@@ -1,4 +1,5 @@
 import logging
+from numbers import Integral
 
 import pandas as pd
 
@@ -15,8 +16,8 @@ def encode_features(feature_matrix, features, top_n=10, include_unknown=True,
         Args:
             feature_matrix (pd.DataFrame): Dataframe of features.
             features (list[PrimitiveBase]): Feature definitions in feature_matrix.
-            top_n (pd.DataFrame): Number of top values to include.
-            include_unknown (pd.DataFrame): Add feature encoding an unknown class.
+            top_n (int): Number of observed values to include, most frequent first.
+            include_unknown (bool): Encode missing and remaining values as an unknown class.
                 defaults to True
             to_encode (list[str]): List of feature names to encode.
                 features not in this list are unencoded in the output matrix
@@ -26,6 +27,13 @@ def encode_features(feature_matrix, features, top_n=10, include_unknown=True,
 
         Returns:
             (pd.Dataframe, list) : encoded feature_matrix, encoded features
+
+        Raises:
+            ValueError: If the limit is invalid, input columns repeat, or generated
+                column names would overwrite other data.
+
+        Ties are broken by descending category order. Unobserved categories are
+        skipped. A limit of zero encodes only the optional unknown indicator.
 
         Example:
             .. ipython:: python
@@ -62,88 +70,91 @@ def encode_features(feature_matrix, features, top_n=10, include_unknown=True,
                                                            to_encode=['purchased'])
                 f_encoded
     """
-    if inplace:
-        X = feature_matrix
-    else:
-        X = feature_matrix.copy()
+    if isinstance(top_n, bool) or not isinstance(top_n, Integral) or top_n < 0:
+        raise ValueError("top_n must be a non-negative integer")
+    if not feature_matrix.columns.is_unique:
+        raise ValueError("Feature matrix columns must be unique")
 
-    encoded = []
-    feature_names = []
+    features = list(features)
+    feature_names = set()
     for feature in features:
-        for fname in feature.get_feature_names():
-            assert fname in X.columns, (
-                "Feature %s not found in feature matrix" % (fname)
-            )
-        feature_names.append(fname)
+        for name in feature.get_feature_names():
+            if name not in feature_matrix.columns:
+                raise AssertionError("Feature %s not found in feature matrix" % name)
+            feature_names.add(name)
 
-    extra_columns = [col for col in X.columns if col not in feature_names]
+    extra_columns = [col for col in feature_matrix.columns if col not in feature_names]
+    passthrough = set(extra_columns)
+    encoded = []
+    plans = []
+    reserved = set(feature_matrix.columns)
 
+    # Resolve all output names before changing data, including in-place calls.
+    def reserve(feature):
+        name = feature.get_name()
+        if name in reserved:
+            raise ValueError("Encoded feature column already exists: %s" % name)
+        reserved.add(name)
+        encoded.append(feature)
+        return name
+
+    iterator = features
     if verbose:
         iterator = make_tqdm_iterator(iterable=features,
                                       total=len(features),
                                       desc="Encoding pass 1",
                                       unit="feature")
-    else:
-        iterator = features
-
-    for f in iterator:
-        # TODO: features with multiple columns are not encoded by this method,
-        # which can cause an "encoded" matrix with non-numeric vlaues
-        is_discrete = issubclass(f.variable_type, Discrete)
-        if (f.number_output_features > 1 or not is_discrete):
-            if f.number_output_features > 1:
-                logger.warning("Feature %s has multiple columns and will not "
-                               "be encoded.  This may result in a matrix with"
-                               " non-numeric values." % (f))
-            encoded.append(f)
+    for feature in iterator:
+        if feature.number_output_features > 1:
+            logger.warning("Feature %s has multiple columns and will not be encoded.", feature)
+            passthrough.update(feature.get_feature_names())
+            encoded.append(feature)
             continue
 
-        if to_encode is not None and f.get_name() not in to_encode:
-            encoded.append(f)
+        source = feature.get_name()
+        if not issubclass(feature.variable_type, Discrete):
+            encoded.append(feature)
+            continue
+        if to_encode is not None and source not in to_encode:
+            passthrough.add(source)
+            encoded.append(feature)
             continue
 
-        val_counts = X[f.get_name()].value_counts().to_frame()
-        index_name = val_counts.index.name
-        if index_name is None:
-            if 'index' in val_counts.columns:
-                index_name = 'level_0'
-            else:
-                index_name = 'index'
-        val_counts.reset_index(inplace=True)
-        val_counts = val_counts.sort_values([f.get_name(), index_name],
-                                            ascending=False)
-        val_counts.set_index(index_name, inplace=True)
-        unique = val_counts.head(top_n).index.tolist()
-        for label in unique:
-            add = f == label
-            encoded.append(add)
-            X[add.get_name()] = (X[f.get_name()] == label).astype(int)
-
+        # pandas 2 changed the default names returned by value_counts(). Give
+        # both axes internal names, independent of user labels such as "count".
+        counts = feature_matrix[source].value_counts()
+        counts = counts[counts > 0].rename_axis("category").reset_index(name="frequency")
+        ranked = counts.sort_values(["frequency", "category"], ascending=False)
+        labels = ranked["category"].head(top_n).tolist()
+        targets = [reserve(feature == value) for value in labels]
+        unknown = None
         if include_unknown:
-            unknown = f.isin(unique).NOT().rename(f.get_name() + " is unknown")
-            encoded.append(unknown)
-            X[unknown.get_name()] = (~X[f.get_name()].isin(unique)).astype(int)
+            unknown = reserve(feature.isin(labels).NOT().rename(source + " is unknown"))
+        plans.append((source, labels, targets, unknown))
 
-        X.drop(f.get_name(), axis=1, inplace=True)
+    matrix = feature_matrix if inplace else feature_matrix.copy()
+    for source, labels, targets, unknown in plans:
+        values = matrix[source]
+        for label, target in zip(labels, targets):
+            matrix[target] = values.eq(label).fillna(False).astype(int)
+        if unknown is not None:
+            matrix[unknown] = (~values.isin(labels)).astype(int)
+        matrix.drop(source, axis=1, inplace=True)
 
-    new_columns = []
-    for e in encoded:
-        new_columns.extend(e.get_feature_names())
-
-    new_columns.extend(extra_columns)
-    new_X = X[new_columns]
-    iterator = new_X.columns
+    columns = [name for feature in encoded for name in feature.get_feature_names()]
+    result = matrix.reindex(columns=columns + extra_columns)
+    iterator = result.columns
     if verbose:
-        iterator = make_tqdm_iterator(iterable=new_X.columns,
-                                      total=len(new_X.columns),
+        iterator = make_tqdm_iterator(iterable=result.columns,
+                                      total=len(result.columns),
                                       desc="Encoding pass 2",
                                       unit="feature")
-    for c in iterator:
-        if c in extra_columns:
+    for name in iterator:
+        if name in passthrough:
             continue
         try:
-            new_X[c] = pd.to_numeric(new_X[c], errors='raise')
+            result[name] = pd.to_numeric(result[name], errors='raise')
         except (TypeError, ValueError):
             pass
 
-    return new_X, encoded
+    return result, encoded
