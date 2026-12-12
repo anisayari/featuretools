@@ -2,6 +2,7 @@ from __future__ import division, print_function
 
 import pandas as pd
 
+from featuretools.selection.selection import _feature_name
 from featuretools.variable_types import Discrete, Numeric
 
 
@@ -84,46 +85,35 @@ def select_high_variance_features(feature_matrix, features=None,
                 elements to total number of nonnull elements is greater than this parameter
         keep (list[str]): list of feature names to force select
     '''
-    keep = keep or []
-    if features:
-        numeric_features = [f.get_name() for f in features if issubclass(f.variable_type, Numeric)]
-        stds = feature_matrix[numeric_features].std(axis=0, skipna=True)
-        means = feature_matrix[numeric_features].mean(axis=0, skipna=True)
-    else:
-        stds = feature_matrix.std(axis=0, skipna=True, numeric_only=True)
-        means = feature_matrix.mean(axis=0, skipna=True, numeric_only=True)
-    cvs = stds / means
-    high_variances = cvs[cvs.abs() > cv_threshold]
-    if features is None:
-        high_variance_feature_names = [f for f in feature_matrix.columns if f in high_variances or f in keep]
-    else:
-        high_variance_features = [f for f in features if f.get_name() in high_variances.index or f.get_name() in keep]
-        high_variance_feature_names = [f.get_name() for f in high_variance_features]
+    keep = set(keep or [])
+    candidates = list(feature_matrix.columns if features is None else features)
+    numeric, discrete = [], []
+    for feature in candidates:
+        name = _feature_name(feature)
+        if hasattr(feature, "variable_type"):
+            if issubclass(feature.variable_type, Numeric):
+                numeric.append(name)
+            if issubclass(feature.variable_type, Discrete):
+                discrete.append(name)
+        elif pd.api.types.is_numeric_dtype(feature_matrix[name].dtype):
+            numeric.append(name)
+        else:
+            discrete.append(name)
 
-    high_variance_feature_matrix = feature_matrix[high_variance_feature_names]
+    values = feature_matrix[numeric]
+    cvs = values.std(axis=0, skipna=True) / values.mean(axis=0, skipna=True)
+    selected = set(cvs[cvs.abs() > cv_threshold].index) | keep
     if categorical_nunique_ratio is not None:
-        if features is not None:
-            discrete_features = [f.get_name() for f in features if issubclass(f.variable_type, Discrete)]
-            ratio = get_categorical_nunique_ratio(feature_matrix[discrete_features], drop_nonumeric=False)
-        else:
-            ratio = get_categorical_nunique_ratio(feature_matrix)
+        ratio = get_categorical_nunique_ratio(feature_matrix[discrete], drop_nonumeric=False)
+        selected.update(ratio[ratio > categorical_nunique_ratio].index)
 
-        high_ratio = ratio[ratio > categorical_nunique_ratio]
-        if features is None:
-            high_cat_feature_names = [f for f in feature_matrix if f in high_ratio.index]
-        else:
-            high_cat_features = [f for f in features if f.get_name() in high_ratio.index]
-            high_cat_feature_names = [f.get_name() for f in high_cat_features]
-            high_variance_features += high_cat_features
-        high_cat_fm = feature_matrix[high_cat_feature_names]
-        high_variance_feature_matrix = pd.concat([high_variance_feature_matrix, high_cat_fm], axis=1)
-    if features is None:
-        return high_variance_feature_matrix
-    else:
-        return high_variance_feature_matrix, high_variance_features
+    # A forced column can also pass a threshold. Emit each candidate once.
+    chosen = [f for f in candidates if _feature_name(f) in selected]
+    result = feature_matrix[[_feature_name(f) for f in chosen]]
+    return result if features is None else (result, chosen)
 
 
-def select_percent_null(feature_matrix, features, max_null_percent=1.0, keep=None):
+def select_percent_null(feature_matrix, features=None, max_null_percent=1.0, keep=None):
     '''Select features where the percentage of null values is below max_null_percent
 
     Args:
@@ -132,14 +122,10 @@ def select_percent_null(feature_matrix, features, max_null_percent=1.0, keep=Non
         max_null_percent (float): Select features below this
         keep (list[str]): list of feature names to force select
     '''
-    keep = keep or []
-
-    null_counts = feature_matrix.isnull().sum()
-    null_percents = null_counts / feature_matrix.shape[0]
-
-    low_nulls = null_percents[null_percents < max_null_percent]
-
-    low_nulls_features = [f for f in features if f.get_name() in low_nulls.index or f.get_name() in keep]
-    low_nulls_feature_names = [f.get_name() for f in low_nulls_features]
-
-    return feature_matrix[low_nulls_feature_names], low_nulls_features
+    keep = set(keep or [])
+    null_percents = feature_matrix.isnull().mean()
+    selected = set(null_percents[null_percents < max_null_percent].index) | keep
+    candidates = feature_matrix.columns if features is None else features
+    chosen = [f for f in candidates if _feature_name(f) in selected]
+    result = feature_matrix[[_feature_name(f) for f in chosen]]
+    return result if features is None else (result, chosen)

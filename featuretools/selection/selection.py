@@ -1,3 +1,8 @@
+def _feature_name(feature):
+    """Selectors accept both feature definitions and ordinary column names."""
+    return feature.get_name() if hasattr(feature, 'get_name') else feature
+
+
 def remove_low_information_features(feature_matrix, features=None):
     """Select features that have at least 2 unique values and that are not all null
 
@@ -15,6 +20,6 @@ def remove_low_information_features(feature_matrix, features=None):
     feature_matrix = feature_matrix[keep]
     if features is not None:
         features = [f for f in features
-                    if f.get_name() in feature_matrix.columns]
+                    if _feature_name(f) in feature_matrix.columns]
         return feature_matrix, features
     return feature_matrix
