@@ -1,3 +1,5 @@
+from numbers import Integral
+
 import pandas as pd
 
 
@@ -14,8 +16,9 @@ def make_temporal_cutoffs(instance_ids,
     If window_size and a start list is provided, then a variable number of windows will be created prior
     to each cutoff time, with the corresponding start time as the first cutoff.
 
-    If num_windows and a start list is provided, then num_windows of variable size will be created prior
-    to each cutoff time, with the corresponding start time as the first cutoff
+    If num_windows and a start list are provided, both endpoints are included.
+    A single requested window returns just the cutoff. The inputs are paired by
+    position, including when a Series has a non-default index.
 
     Args:
         instance_ids (list, np.ndarray, or pd.Series): list of instance ids. This function will make a
@@ -26,25 +29,37 @@ def make_temporal_cutoffs(instance_ids,
         num_windows (int, optional): number of windows in each new cutoff series
         start (list, optional): list of start times for each instance id
     '''
-    if (window_size is not None and
-            num_windows is not None and
-            start is not None):
-        raise ValueError("Only supply 2 of the 3 optional args, window_size, num_windows and start")
+    if sum(value is not None for value in (window_size, num_windows, start)) != 2:
+        raise ValueError("Supply exactly 2 of window_size, num_windows and start")
+    if len(instance_ids) != len(cutoffs) or (start is not None and len(start) != len(cutoffs)):
+        raise ValueError("instance_ids, cutoffs and start must have the same length")
+    if num_windows is not None:
+        if isinstance(num_windows, bool) or not isinstance(num_windows, Integral) or num_windows < 1:
+            raise ValueError("num_windows must be a positive integer")
+    if window_size is not None:
+        window_size = pd.tseries.frequencies.to_offset(window_size)
+        if window_size is None or window_size.n <= 0:
+            raise ValueError("window_size must be positive")
+
+    if len(cutoffs) == 0:
+        return pd.DataFrame({'time': pd.to_datetime(cutoffs), 'instance_id': instance_ids},
+                            columns=['time', 'instance_id'])
+
+    starts = iter(start) if start is not None else None
     out = []
-    for i, id_time in enumerate(zip(instance_ids, cutoffs)):
-        _id, time = id_time
-        _window_size = window_size
-        _start = None
-        if start is not None:
-            if window_size is None:
-                _window_size = (time - start[i]) / (num_windows - 1)
-            else:
-                _start = start[i]
-        to_add = pd.DataFrame()
-        to_add["time"] = pd.date_range(end=time,
-                                       periods=num_windows,
-                                       freq=_window_size,
-                                       start=_start)
-        to_add['instance_id'] = [_id] * len(to_add['time'])
-        out.append(to_add)
-    return pd.concat(out).reset_index(drop=True)
+    for instance_id, cutoff in zip(instance_ids, cutoffs):
+        if pd.isnull(cutoff):
+            raise ValueError("Each cutoff must be a valid time")
+        first = next(starts) if starts is not None else None
+        if starts is not None and (pd.isnull(first) or pd.Timestamp(first) > pd.Timestamp(cutoff)):
+            raise ValueError("Each start must be a valid time at or before its cutoff")
+        if num_windows == 1:
+            times = pd.DatetimeIndex([pd.Timestamp(cutoff)])
+        else:
+            # Let pandas interpolate both endpoints. Rounding a single period
+            # first can lose the requested start, especially at nanosecond scale.
+            times = pd.date_range(start=first, end=cutoff,
+                                  periods=num_windows, freq=window_size)
+        out.append(pd.DataFrame({'time': times, 'instance_id': [instance_id] * len(times)},
+                                columns=['time', 'instance_id']))
+    return pd.concat(out, ignore_index=True)
